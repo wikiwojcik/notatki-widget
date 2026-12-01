@@ -28,6 +28,13 @@ object Api {
 
     fun lastError(c: Context): String? = prefs(c).getString("error", null)
 
+    /** Błąd przy rysowaniu widgetu (pokazywany w aplikacji, żeby łatwiej było go zgłosić). */
+    fun widgetError(c: Context): String? = prefs(c).getString("widget_error", null)
+
+    fun setWidgetError(c: Context, e: String?) {
+        prefs(c).edit().apply { if (e == null) remove("widget_error") else putString("widget_error", e) }.apply()
+    }
+
     @Throws(IOException::class)
     fun fetch(c: Context): List<Note> {
         val token = token(c) ?: throw IOException("Brak połączenia z kontem")

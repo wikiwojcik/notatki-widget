@@ -54,7 +54,29 @@ class NotesWidget : AppWidgetProvider() {
                 failed = true
                 Api.cached(context)
             }
-            ids.forEach { manager.updateAppWidget(it, build(context, it, notes, failed)) }
+            ids.forEach {
+                try {
+                    manager.updateAppWidget(it, build(context, it, notes, failed))
+                    Api.setWidgetError(context, null)
+                } catch (e: Throwable) {
+                    // zamiast wiecznego "Ładuję…" pokaż, co poszło nie tak
+                    Api.setWidgetError(context, e.toString())
+                    val rv = RemoteViews(context.packageName, R.layout.widget)
+                    rv.setTextViewText(R.id.empty, "Błąd widgetu:\n" + e.toString().take(160))
+                    rv.setOnClickPendingIntent(
+                        R.id.empty,
+                        PendingIntent.getBroadcast(
+                            context, 3,
+                            Intent(context, NotesWidget::class.java).setAction(ACTION_REFRESH),
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                        ),
+                    )
+                    try {
+                        manager.updateAppWidget(it, rv)
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
             if (Build.VERSION.SDK_INT < 31) manager.notifyAppWidgetViewDataChanged(ids, R.id.list)
         }
 
@@ -136,9 +158,10 @@ class NotesWidget : AppWidgetProvider() {
             )
 
             // szablon kliknięcia w notatkę — adres uzupełnia każda notatka
+            // musi być jawna aktywność — Android 14+ odrzuca zmienne PendingIntenty bez celu
             val template = PendingIntent.getActivity(
                 context, 1,
-                Intent(Intent.ACTION_VIEW).addCategory(Intent.CATEGORY_BROWSABLE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                Intent(context, OpenActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
             )
             rv.setPendingIntentTemplate(R.id.list, template)

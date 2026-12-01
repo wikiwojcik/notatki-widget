@@ -105,20 +105,25 @@ class MainActivity : Activity() {
         Api.setToken(this, token)
         status.text = "Sprawdzam połączenie…"
         thread {
-            val msg = try {
+            var msg = try {
                 val n = Api.fetch(this).size
                 "Połączono ✓ Widget widzi notatek: $n.\nDodaj go: przytrzymaj ekran główny → Widżety → Notatki widget."
             } catch (e: Exception) {
                 "Nie udało się połączyć: ${e.message}"
             }
-            runOnUiThread {
-                status.text = msg
-                NotesWidget.refreshAll(this)
-            }
+            NotesWidget.refreshNow(this)
+            Api.widgetError(this)?.let { msg += "\n\nBłąd widgetu: $it" }
+            runOnUiThread { status.text = msg }
         }
     }
 
     private fun showState() {
-        status.text = if (Api.token(this) != null) "Widget jest połączony ✓" else "Widget nie jest jeszcze połączony."
+        val token = Api.token(this)
+        if (token == null) {
+            status.text = "Widget nie jest jeszcze połączony."
+            return
+        }
+        // przy otwarciu aplikacji: od razu odśwież widget i pokaż ewentualny błąd
+        connect(token)
     }
 }
