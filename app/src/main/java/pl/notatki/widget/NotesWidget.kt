@@ -7,71 +7,149 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.text.Html
+import android.view.View
 import android.widget.RemoteViews
+import kotlin.concurrent.thread
 
 class NotesWidget : AppWidgetProvider() {
 
     override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
-        ids.forEach { manager.updateAppWidget(it, build(context, it)) }
-        manager.notifyAppWidgetViewDataChanged(ids, R.id.list)
+        refreshAsync(context)
     }
 
     override fun onReceive(context: Context, intent: Intent) {
         super.onReceive(context, intent)
-        if (intent.action == ACTION_REFRESH) refreshAll(context)
+        if (intent.action == ACTION_REFRESH) refreshAsync(context)
+    }
+
+    // pobranie w tle; goAsync pozwala dokończyć po wyjściu z onReceive
+    private fun refreshAsync(context: Context) {
+        val pending = goAsync()
+        thread {
+            try {
+                refreshNow(context)
+            } finally {
+                pending.finish()
+            }
+        }
     }
 
     companion object {
         const val ACTION_REFRESH = "pl.notatki.widget.REFRESH"
 
-        fun refreshAll(context: Context) {
-            val manager = AppWidgetManager.getInstance(context)
-            val ids = manager.getAppWidgetIds(ComponentName(context, NotesWidget::class.java))
+        private fun ids(context: Context): IntArray =
+            AppWidgetManager.getInstance(context).getAppWidgetIds(ComponentName(context, NotesWidget::class.java))
+
+        /** Pobiera notatki (lub bierze ostatnie zapisane) i przerysowuje widgety. Wołać poza wątkiem UI. */
+        fun refreshNow(context: Context) {
+            val ids = ids(context)
             if (ids.isEmpty()) return
-            ids.forEach { manager.updateAppWidget(it, build(context, it)) }
-            manager.notifyAppWidgetViewDataChanged(ids, R.id.list)
+            val manager = AppWidgetManager.getInstance(context)
+            var failed = false
+            val notes = if (Api.token(context) == null) emptyList() else try {
+                Api.fetch(context)
+            } catch (e: Exception) {
+                failed = true
+                Api.cached(context)
+            }
+            ids.forEach { manager.updateAppWidget(it, build(context, it, notes, failed)) }
+            if (Build.VERSION.SDK_INT < 31) manager.notifyAppWidgetViewDataChanged(ids, R.id.list)
         }
 
-        /** Tekst pod listą, gdy nie ma czego pokazać. */
-        fun updateEmptyText(context: Context, empty: Boolean) {
-            if (!empty) return
-            val manager = AppWidgetManager.getInstance(context)
-            val ids = manager.getAppWidgetIds(ComponentName(context, NotesWidget::class.java))
-            val text = when {
-                Api.token(context) == null -> "Dotknij, żeby połączyć widget z notatkami"
-                Api.lastError(context) != null -> "Nie udało się pobrać notatek.\nDotknij ↻, żeby spróbować ponownie."
-                else -> "Brak widocznych notatek"
+        fun refreshAll(context: Context) {
+            thread { refreshNow(context) }
+        }
+
+        private fun appIntent(uri: String) =
+            Intent(Intent.ACTION_VIEW, Uri.parse(uri)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+        /** Adres otwierający konkretną notatkę do edycji. */
+        fun noteUrl(id: String) = Api.APP_URL + "?note=" + Uri.encode(id)
+
+        fun itemViews(ctx: Context, n: Api.Note): RemoteViews {
+            val rv = RemoteViews(ctx.packageName, R.layout.widget_item)
+            rv.setInt(R.id.item_root, "setBackgroundResource", background(n.color))
+            val body = trimTrailing(Html.fromHtml(n.html, Html.FROM_HTML_MODE_COMPACT))
+            val title = n.title.trim()
+            when {
+                title.isNotEmpty() -> {
+                    rv.setTextViewText(R.id.title, title)
+                    rv.setViewVisibility(R.id.title, View.VISIBLE)
+                }
+                body.isBlank() -> {
+                    rv.setTextViewText(R.id.title, "Pusta notatka")
+                    rv.setViewVisibility(R.id.title, View.VISIBLE)
+                }
+                else -> rv.setViewVisibility(R.id.title, View.GONE)
             }
-            ids.forEach {
-                val rv = RemoteViews(context.packageName, R.layout.widget)
-                rv.setTextViewText(R.id.empty, text)
-                manager.partiallyUpdateAppWidget(it, rv)
+            if (body.isNotBlank()) {
+                rv.setTextViewText(R.id.body, body)
+                rv.setViewVisibility(R.id.body, View.VISIBLE)
+            } else {
+                rv.setViewVisibility(R.id.body, View.GONE)
             }
+            // dotknięcie notatki: otwórz ją w aplikacji Notatki
+            rv.setOnClickFillInIntent(R.id.item_root, Intent().setData(Uri.parse(noteUrl(n.id))))
+            return rv
+        }
+
+        private fun trimTrailing(s: CharSequence): CharSequence {
+            var end = s.length
+            while (end > 0 && s[end - 1].isWhitespace()) end--
+            return s.subSequence(0, end)
+        }
+
+        private fun background(color: String) = when (color) {
+            "green" -> R.drawable.note_green
+            "blue" -> R.drawable.note_blue
+            "pink" -> R.drawable.note_pink
+            "gray" -> R.drawable.note_gray
+            else -> R.drawable.note_yellow
         }
 
         @Suppress("DEPRECATION")
-        private fun build(context: Context, id: Int): RemoteViews {
+        private fun build(context: Context, id: Int, notes: List<Api.Note>, failed: Boolean): RemoteViews {
             val rv = RemoteViews(context.packageName, R.layout.widget)
+            val hasToken = Api.token(context) != null
 
-            val svc = Intent(context, NotesWidgetService::class.java).apply {
-                putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
-                data = Uri.parse(toUri(Intent.URI_INTENT_SCHEME))
+            if (Build.VERSION.SDK_INT >= 31) {
+                val items = RemoteViews.RemoteCollectionItems.Builder().setHasStableIds(true).setViewTypeCount(1)
+                notes.forEach { items.addItem(it.id.hashCode().toLong(), itemViews(context, it)) }
+                rv.setRemoteAdapter(R.id.list, items.build())
+            } else {
+                val svc = Intent(context, NotesWidgetService::class.java).apply {
+                    putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                    data = Uri.parse(toUri(Intent.URI_INTENT_SCHEME))
+                }
+                rv.setRemoteAdapter(R.id.list, svc)
             }
-            rv.setRemoteAdapter(R.id.list, svc)
             rv.setEmptyView(R.id.list, R.id.empty)
+            rv.setTextViewText(
+                R.id.empty,
+                when {
+                    !hasToken -> "Dotknij, żeby połączyć widget z notatkami"
+                    failed && notes.isEmpty() -> "Nie udało się pobrać notatek.\nDotknij, żeby spróbować ponownie."
+                    else -> "Brak widocznych notatek"
+                },
+            )
 
-            val openApp = PendingIntent.getActivity(
+            // szablon kliknięcia w notatkę — adres uzupełnia każda notatka
+            val template = PendingIntent.getActivity(
                 context, 1,
-                Intent(Intent.ACTION_VIEW, Uri.parse(Api.APP_URL)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                Intent(Intent.ACTION_VIEW).addCategory(Intent.CATEGORY_BROWSABLE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
             )
-            rv.setPendingIntentTemplate(R.id.list, openApp)
+            rv.setPendingIntentTemplate(R.id.list, template)
+
+            val openApp = PendingIntent.getActivity(
+                context, 5, appIntent(Api.APP_URL), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
             rv.setOnClickPendingIntent(R.id.header, openApp)
 
             val newNote = PendingIntent.getActivity(
-                context, 2,
-                Intent(Intent.ACTION_VIEW, Uri.parse(Api.APP_URL + "?new=1")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                context, 2, appIntent(Api.APP_URL + "?new=1"), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             rv.setOnClickPendingIntent(R.id.btn_add, newNote)
 
@@ -82,16 +160,12 @@ class NotesWidget : AppWidgetProvider() {
             )
             rv.setOnClickPendingIntent(R.id.btn_refresh, refresh)
 
-            // pusty widget: bez tokenu otwórz konfigurację, z tokenem odśwież
-            val emptyAction = if (Api.token(context) == null) {
-                PendingIntent.getActivity(
-                    context, 4,
-                    Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                )
-            } else refresh
+            val emptyAction = if (!hasToken) PendingIntent.getActivity(
+                context, 4,
+                Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            ) else refresh
             rv.setOnClickPendingIntent(R.id.empty, emptyAction)
-            if (Api.token(context) == null) rv.setTextViewText(R.id.empty, "Dotknij, żeby połączyć widget z notatkami")
             return rv
         }
     }

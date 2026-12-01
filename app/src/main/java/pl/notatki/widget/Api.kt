@@ -45,8 +45,8 @@ object Api {
         val conn = URL("$SB_URL/rest/v1/rpc/widget_notes").openConnection() as HttpURLConnection
         try {
             conn.requestMethod = "POST"
-            conn.connectTimeout = 15000
-            conn.readTimeout = 15000
+            conn.connectTimeout = 8000
+            conn.readTimeout = 8000
             conn.doOutput = true
             conn.setRequestProperty("apikey", SB_KEY)
             conn.setRequestProperty("Content-Type", "application/json")
